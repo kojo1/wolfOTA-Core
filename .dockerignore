@@ -1,0 +1,5 @@
+deps
+build/sim/*-obj
+build/sim/*.bin
+build/sim/o4d.elf
+.git

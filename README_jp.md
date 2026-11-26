@@ -42,19 +42,45 @@ PSA Certified API と、独自拡張 1 個だけです。
 - PSA Crypto: `psa_generate_key`, `psa_open_key`, `psa_export_public_key`,
   `psa_sign_hash`, `psa_destroy_key` (TLS 鍵は Secure 側から出ない)
 - PSA Protected Storage: `psa_ps_set`, `_get`, `_get_info`, `_remove`
+  (当面は使わない: wolfBoot の PS は RAM のみで再起動で消えるため、
+  デバイス証明書は NS 側のファイルに置く)
 - `o4d_sec_get_dice_cert(which, buf, max, len)`: DeviceID 証明書または IAK 証明書
+
+NS 側が永続鍵を作れるよう、wolfBoot に小さなパッチを当てる
+(`device/common/wolfboot/0001-psa-persistent-keys.patch`)。
+
+## シミュレータ
+
+```sh
+scripts/build.sh          # 依存の取得、コンパイル、Docker イメージ
+test/test-enroll.sh       # 通しテスト
+```
+
+デバイスは Secure ワールド役のプロセス (wolfBoot の PSA サービスと DICE
+layer 0) と、wolfBoot sim が起動する NS アプリ (`o4d`) からなり、両者は
+`psa_call()` だけでつながります。EST サーバは nonce を配り、CSR の証拠を
+評価してから証明書を発行します。テストは、登録済みデバイスの登録、
+再起動後の鍵の保持、未登録デバイスの拒否、正しく署名されているが未登録の
+ファームウェアの拒否を確かめます。詳細は設計メモの 8 章を参照してください。
 
 ## ディレクトリ構成
 
 | パス | 内容 |
 |---|---|
-| `device/common/` | 全ターゲット共通のデバイス側コード |
+| `device/common/ns/` | NS 側のアプリ (鍵、nonce、CSR、EST) |
+| `device/common/secure/` | Secure 側の追加分 (DICE layer 0、o4d_sec サービス) |
+| `device/common/include/` | 境界の独自拡張 (`o4d_sec.h`) |
+| `device/common/wolfboot/` | wolfBoot へのパッチ |
 | `device/hw/sim/` | ホスト上のシミュレータ (wolfBoot sim) |
-| `device/hw/frdm-mcxn947/` | NXP FRDM-MCXN947 ポート |
+| `device/hw/frdm-mcxn947/` | NXP FRDM-MCXN947 ポート (未着手) |
 | `server/est/` | 発行前フックと nonce エンドポイントを持つ EST サーバ |
 | `server/verify/` | 証拠の評価 |
+| `docker/base/` | ビルド用ベースイメージ (デバイス SDK) |
+| `scripts/` | 依存の取得とビルド |
 | `test/` | テスト |
 | `docs/` | 設計メモ |
+
+`deps/` (取得した依存) と `build/` (成果物) はコミットしません。
 
 ## グローバル gitignore について
 

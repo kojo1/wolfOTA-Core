@@ -84,7 +84,7 @@ AttestationBundle ::= SEQUENCE {
 
 | 要素 | 内容 |
 |---|---|
-| `attestations[0].type` | PSA トークンを表す OID。ドラフトは形式 OID を定義しない。PoC は私用 OID (または CMW で包む)。**未決** |
+| `attestations[0].type` | PSA トークンを表す OID。ドラフトは形式 OID を定義しない。PoC は UUID 由来の OID (ITU-T X.667) `2.25.37854860928605142238374153493122129871` を使う。登録 OID か CMW への移行は**未決** |
 | `attestations[0].stmt` | PSA トークン (COSE_Sign1) を OCTET STRING で包む |
 | `certs` | IAK 証明書、DeviceID 証明書 |
 | CSR 鍵との結び付け | challenge に CSR 公開鍵のハッシュを入れる (4 章) |
@@ -100,7 +100,12 @@ AttestationBundle ::= SEQUENCE {
   `id-aa-attestation` 属性に格納。
 
 サーバ (Go) は `RawTBSCertificateRequest` を自前で解析し、両案に対応する。
-CSR は約 2KB の見込み。wolfCert / EST 経路のバッファ上限は要確認。
+
+sim の実測: トークン 490B + 証明書 1081B、CSR 全体 1901B。wolfCert の
+`wolfcert_csr_build` は出力バッファの見積もり (`der_cap`) にカスタム拡張の
+大きさを含めないため、CSR は wolfSSL の `wc_MakeCertReq_ex` /
+`wc_SignCert_ex` で直接作る (`device/common/ns/o4d_csr.c`)。EST の送信は
+wolfCert (`wolfcert_est_simple_enroll`) を使う。
 
 ## 4. 鮮度の保証
 
@@ -155,7 +160,19 @@ nonce 表を追加。
 | `psa_export_public_key` | CSR の SPKI と challenge 用ハッシュ |
 | `psa_sign_hash` | CSR の自己署名、TLS CertificateVerify |
 | `psa_destroy_key` | 再登録時の破棄 |
-| `psa_ps_set` / `_get` / `_get_info` / `_remove` | デバイス証明書の保存 |
+| `psa_ps_set` / `_get` / `_get_info` / `_remove` | デバイス証明書の保存 (**当面使わない**: 下記) |
+
+wolfBoot の Protected Storage (`src/arm_tee_psa_ipc.c`) は RAM 上の表
+(4 項目 × 512B) で、再起動で消える。デバイス証明書は秘密ではない (使う側が
+検証する) ため、当面は NS 側のファイルに置く (`data/device.crt`)。PS の永続化は
+wolfBoot への提案事項 (6 章)。
+
+wolfBoot の PSA Crypto 受付 (`arm_tee_psa_ipc.c`) は、NS 側が import /
+generate する鍵の lifetime を無条件に VOLATILE に書き換える (v2.10.0、master
+とも)。TZ_PSA ビルドには永続鍵の保管 (`src/psa_store.c`、フラッシュの鍵
+保管庫) がリンクされているので、`WOLFBOOT_PSA_PERSISTENT_KEYS` で要求どおりの
+lifetime を残すパッチを持つ (`device/common/wolfboot/0001-psa-persistent-keys.patch`、
+上流提案候補)。
 
 ### 5.2 独自拡張
 
@@ -195,14 +212,16 @@ wolfCert / wolfSSL からの PSA 鍵利用は、wolfCert の CryptoCb 鍵オフ�
 
 ## 6. 未決・要確認事項
 
-1. wolfBoot PSA Crypto の persistent key: 再起動後に `psa_open_key` で開けるか
-   (`psa_store.c` 経由)。実機で確認。
+1. wolfBoot PSA Crypto の persistent key: wolfBoot は NS からの鍵を VOLATILE に
+   強制する (5.1)。パッチ 0001 で解除し、sim では電源再投入後も鍵が残ることを
+   確認済み (sim の保管は `sim_psa_store.c`)。実機 (`psa_store.c` の鍵保管庫)
+   での確認と、パッチの上流提案が残る。
 2. 鍵の所在の証明: 標準 API だけでは「計測済み正規イメージのプラットフォームが
    この鍵を要求した」までしか示せず、鍵が Secure 側でエクスポート不可で
    あることは示せない。将来の拡張として、Secure 側が自身の保持鍵に限って
    証拠を作る API (例 `o4d_sec_attest_key`) と、通常トークンと区別できる
    クレームを検討する。
-3. PSA トークンの形式 OID (私用 OID か CMW か)。
+3. PSA トークンの形式 OID: 当面 UUID 由来の OID。登録 OID か CMW か。
 4. 案 A (wolfSSL CSR 任意属性 API) の上流提案。
 5. wolfCert `getnonce` の上流提案。
 6. CA が DeviceID を信頼する根拠 (製造時の台帳登録)。今回は固定許可リスト。
@@ -212,13 +231,70 @@ wolfCert / wolfSSL からの PSA 鍵利用は、wolfCert の CryptoCb 鍵オフ�
    (dice.c の NULL ポインタ扱い)。上流に報告する。
 9. トークン適合性: wolfBoot のトークンは ESP256 / タグなしで厳密な RFC 9783
    ではない。Verifier はこれを受け入れる前提。
+10. wolfBoot の Protected Storage が RAM のみ (4 × 512B)。永続化を wolfBoot に
+    提案するか、証明書を NS 側に置き続けるか。
+11. wolfCert `wolfcert_csr_build` の `der_cap` がカスタム拡張を見積もらない
+    (上流報告候補)。
 
 ## 7. 進め方
 
 1. sim での通し: `getnonce` → トークン → CSR (案 B) → `/simpleenroll` →
-   証明書保存。
+   証明書保存。**完了 (2026-11-26、8 章)**
 2. FRDM-MCXN947 への移植。
 3. 上流提案 (wolfSSL 案 A、wolfCert `getnonce`、wolfBoot layer 0 と 256B バグ)。
+
+## 8. sim の実装 (2026-11-26)
+
+### 8.1 構成
+
+```
+device コンテナ (1 回の実行 = 1 回の電源投入)
+  o4d-secure   Secure ワールド役のプロセス。wolfBoot のソースそのもの:
+               arm_tee_psa_ipc.c (PSA 受付), dice.c, wolfPSA, wolfCOSE,
+               wolfCrypt (wolfBoot の user_settings.h + 証明書生成)
+               + wolfOTA-Core の DICE layer 0 (sec_dice.c 等)
+               psa_call() を Unix ソケットで受ける (NSC veneer の代役)
+  wolfboot.elf wolfBoot sim。o4d を検証して起動 (fexecve)
+  o4d          NS アプリ。wolfBoot の PSA クライアント (zephyr/src/
+               arm_tee_crypto_api.c, arm_tee_attest_api.c) を無改造で使い、
+               psa_call() だけ sim 用 (sim_psa_call.c)
+est コンテナ   globalsign/est + getnonce + 証拠評価 (server/verify)
+               + テスト CA (初回起動時に生成)
+```
+
+NS と Secure は別プロセス・別 wolfCrypt (NS はデバイス SDK の wolfSSL
+v5.9.4、Secure は wolfBoot の lib/wolfssl)。NS が Secure 側に触れるのは
+`psa_call()` だけで、ビルド時に検査する (`check-boundary`: 使っているのは
+`psa_crypto_init`, `psa_generate_key`, `psa_export_public_key`,
+`psa_sign_hash`, `psa_destroy_key`, `psa_initial_attest_get_token`,
+`o4d_sec_get_dice_cert`)。
+
+「工場」: 初回起動でフラッシュイメージと UDS を書き、DeviceID 証明書と
+リファレンス値を `factory` ボリューム (製造記録) に出す。EST サーバはそこを
+登録台帳 (許可リスト) とリファレンス値として読む。
+
+### 8.2 使い方
+
+```sh
+scripts/build.sh          # 依存取得 (deps/)、コンパイル (build/sim)、イメージ
+test/test-enroll.sh       # 通しテスト (毎回ボリュームを作り直す)
+```
+
+Docker VM の空きが少ないため、コンパイルはベースイメージ内でリポジトリを
+bind mount して行い、成果物だけを小さなイメージに入れる。
+
+### 8.3 テスト結果 (test-enroll.sh、8/8 PASS)
+
+1. 登録済みデバイスの登録: getnonce → トークン → CSR (1901B) →
+   `/simpleenroll` → 証明書発行・保存。EST 側で証拠検証 OK
+2. 再起動: 保存済み証明書と PSA の永続鍵が一致 (鍵が電源断を越えて残る)
+3. 未登録デバイス: `DeviceID is not registered` で拒否
+4. 正しく署名されているが未登録のビルド (v2): wolfBoot は署名検証を通して
+   起動するが、`image measurement ... (v2) is not a reference value` で拒否
+   (KA-SAT 型シナリオ)
+
+nonce の一回限り・期限・未使用数の上限は Go の単体テスト
+(`server/est/nonce_test.go`)。
 
 ## 参考
 

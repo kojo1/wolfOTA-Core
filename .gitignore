@@ -33,3 +33,6 @@ build/
 .DS_Store
 *.swp
 .vscode/
+
+# fetched sources (scripts/fetch-deps.sh)
+deps/

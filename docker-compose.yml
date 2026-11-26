@@ -1,0 +1,41 @@
+# wolfOTA-Core simulation: EST server and one device. Build with
+# scripts/build.sh; run with test/test-enroll.sh.
+#
+# Volumes:
+#   pki      test CA and the EST server's TLS key (server only)
+#   trust    the device's trust anchor (the test CA certificate)
+#   factory  the manufacturer's records: registered DeviceID certificates
+#            and firmware reference values (written by the device's factory
+#            step, read by the EST server)
+#   device   the device's persistent state (flash, UDS, PSA key store, cert)
+name: wolfota-core
+
+services:
+  est:
+    build: server
+    image: wolfota-core-est:dev
+    volumes:
+      - pki:/pki
+      - trust:/trust
+      - factory:/factory:ro
+    networks:
+      default:
+        aliases: [est.wolfota.test]
+
+  device:
+    build:
+      context: .
+      dockerfile: device/hw/sim/Dockerfile
+    image: wolfota-core-device:dev
+    profiles: ["device"]
+    hostname: sim-device-1
+    volumes:
+      - device:/device
+      - factory:/factory
+      - trust:/opt/o4d/trust:ro
+
+volumes:
+  pki:
+  trust:
+  factory:
+  device:

@@ -1,0 +1,40 @@
+wolfBoot PSA service: allow persistent keys from the non-secure side
+
+wolfBoot's PSA Crypto dispatch (src/arm_tee_psa_ipc.c) turns every key the
+non-secure side imports or generates into a volatile key, even though the
+WOLFCRYPT_TZ_PSA build links the flash key vault (src/psa_store.c) that
+wolfPSA uses for persistent keys. wolfOTA-Core keeps the device TLS key as a
+persistent, non-exportable PSA key, so with WOLFBOOT_PSA_PERSISTENT_KEYS the
+requested lifetime is kept. Same code in wolfBoot v2.10.0 and master
+(2026-11-25); proposed upstream.
+
+diff --git a/src/arm_tee_psa_ipc.c b/src/arm_tee_psa_ipc.c
+index 84b3923..f87a6d5 100644
+--- a/src/arm_tee_psa_ipc.c
++++ b/src/arm_tee_psa_ipc.c
+@@ -417,10 +417,12 @@ static psa_status_t wolfboot_crypto_dispatch(const psa_invec *in_vec,
+         }
+         {
+             psa_key_attributes_t attr = *(const psa_key_attributes_t *)in_vec[1].base;
++#ifndef WOLFBOOT_PSA_PERSISTENT_KEYS
+             /* Fallback to volatile storage if persistent storage is unavailable. */
+             if (!PSA_KEY_LIFETIME_IS_VOLATILE(attr.lifetime)) {
+                 attr.lifetime = PSA_KEY_LIFETIME_VOLATILE;
+             }
++#endif
+             return psa_import_key(&attr,
+                                   (const uint8_t *)in_vec[2].base,
+                                   in_vec[2].len,
+@@ -439,10 +441,12 @@ static psa_status_t wolfboot_crypto_dispatch(const psa_invec *in_vec,
+         }
+         {
+             psa_key_attributes_t attr = *(const psa_key_attributes_t *)in_vec[1].base;
++#ifndef WOLFBOOT_PSA_PERSISTENT_KEYS
+             /* Fallback to volatile storage if persistent storage is unavailable. */
+             if (!PSA_KEY_LIFETIME_IS_VOLATILE(attr.lifetime)) {
+                 attr.lifetime = PSA_KEY_LIFETIME_VOLATILE;
+             }
++#endif
+             return psa_generate_key(&attr,
+                                     (psa_key_id_t *)out_vec[0].base);
+         }
