@@ -1,0 +1,35 @@
+# The user-wide ~/.gitignore_global ignores Makefile, config.h and .gitignore.
+# It also ignores directories named server, client, benchmark and spec.
+# Re-include them here; this file itself must be added with `git add -f`.
+# Before a push, check `git status --ignored` for sources hidden by the
+# global ignore.
+!.gitignore
+!Makefile
+!**/Makefile
+!config.h
+!**/config.h
+!server
+!client
+!benchmark
+!spec
+
+# build output
+build/
+*.o
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+*.d
+
+# local secrets and generated PKI
+*.key
+*.pem
+!test/fixtures/**/*.pem
+.env
+
+# editors / OS
+.DS_Store
+*.swp
+.vscode/
