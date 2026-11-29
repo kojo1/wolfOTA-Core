@@ -5,44 +5,18 @@
  *   { "nonce": "<base64url>", "expiry": <seconds> }
  *
  * wolfCert has no call for it yet (an upstream candidate), so this is a
- * small HTTPS GET over wolfSSL. The server checks freshness and single use
- * of the nonce when the CSR arrives; the draft's binding of the two requests
- * to one session is not implemented yet (design notes, section 4).
+ * small HTTPS GET over wolfSSL, on the platform's TCP client (o4d_io). The
+ * server checks freshness and single use of the nonce when the CSR arrives;
+ * the draft's binding of the two requests to one session is not implemented
+ * yet (design notes, section 4).
  */
 #include "o4d.h"
 
 #include <wolfssl/ssl.h>
 #include <wolfssl/wolfcrypt/coding.h>
 
-#include <netdb.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-static int tcp_connect(const char* host, int port)
-{
-    struct addrinfo hints, *res = NULL, *ai;
-    char ps[8];
-    int fd = -1;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(ps, sizeof(ps), "%d", port);
-    if (getaddrinfo(host, ps, &hints, &res) != 0)
-        return -1;
-    for (ai = res; ai != NULL; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd >= 0 && connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
-            break;
-        if (fd >= 0)
-            close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
 
 /* "nonce": "..." -> raw bytes */
 static int parse_nonce(const char* body, uint8_t nonce[O4D_NONCE_LEN])
@@ -79,11 +53,11 @@ int o4d_get_nonce(const uint8_t* trust, size_t trust_len,
     char req[256], rsp[4096];
     WOLFSSL_CTX* ctx = NULL;
     WOLFSSL* ssl = NULL;
-    int fd, n, total = 0, rc = -1;
+    void* conn = NULL;
+    int n, total = 0, rc = -1;
     const char* body;
 
-    fd = tcp_connect(O4D_EST_HOST, O4D_EST_PORT);
-    if (fd < 0) {
+    if (o4d_io_connect(O4D_EST_HOST, O4D_EST_PORT, 15000, &conn) != 0) {
         fprintf(stderr, "[o4d] getnonce: cannot connect to %s:%d\n",
                 O4D_EST_HOST, O4D_EST_PORT);
         return -1;
@@ -97,9 +71,9 @@ int o4d_get_nonce(const uint8_t* trust, size_t trust_len,
     if (ssl == NULL ||
         wolfSSL_UseSNI(ssl, WOLFSSL_SNI_HOST_NAME, O4D_EST_HOST,
                        (word16)strlen(O4D_EST_HOST)) != WOLFSSL_SUCCESS ||
-        wolfSSL_check_domain_name(ssl, O4D_EST_HOST) != WOLFSSL_SUCCESS ||
-        wolfSSL_set_fd(ssl, fd) != WOLFSSL_SUCCESS)
+        wolfSSL_check_domain_name(ssl, O4D_EST_HOST) != WOLFSSL_SUCCESS)
         goto out;
+    o4d_transport_wolfssl(ssl, conn);
     if (wolfSSL_connect(ssl) != WOLFSSL_SUCCESS) {
         fprintf(stderr, "[o4d] getnonce: TLS handshake failed (%d)\n",
                 wolfSSL_get_error(ssl, 0));
@@ -132,6 +106,6 @@ out:
     }
     if (ctx != NULL)
         wolfSSL_CTX_free(ctx);
-    close(fd);
+    o4d_io_close(conn);
     return rc;
 }

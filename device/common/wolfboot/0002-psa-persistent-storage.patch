@@ -1,0 +1,147 @@
+wolfBoot PSA service: persistent Protected Storage
+
+wolfBoot's Protected Storage service (src/arm_tee_psa_ipc.c) keeps its
+objects in a RAM table only, so they are gone after a reset. With
+WOLFBOOT_PSA_PS_PERSISTENT every object is also written to the store wolfPSA
+uses for persistent keys (src/psa_store.c: the flash key vault; any
+WOLFPSA_CUSTOM_STORE), as an object type of its own, and loaded from there on
+first use; the RAM table becomes a cache. wolfOTA-Core keeps the device
+certificate there. Same code in wolfBoot v2.10.0 and master (2026-11-26);
+proposed upstream.
+
+--- a/src/arm_tee_psa_ipc.c
++++ b/src/arm_tee_psa_ipc.c
+@@ -237,7 +237,7 @@
+ }
+ #endif /* WOLFBOOT_NO_SYSCALL_STUBS */
+ 
+-static struct wolfboot_ps_entry *wolfboot_ps_find(psa_storage_uid_t uid)
++static struct wolfboot_ps_entry *wolfboot_ps_find_ram(psa_storage_uid_t uid)
+ {
+     for (size_t i = 0; i < WOLFBOOT_PS_MAX_ENTRIES; i++) {
+         if (g_ps_entries[i].in_use && g_ps_entries[i].uid == uid) {
+@@ -261,7 +261,99 @@
+     }
+     return NULL;
+ }
++
++#ifdef WOLFBOOT_PSA_PS_PERSISTENT
++/* Persistent Protected Storage: every object is also kept in the store
++ * wolfPSA uses for persistent keys (src/psa_store.c, the flash key vault),
++ * as its own object type; the RAM table above is a cache of it. An object
++ * is a small record header followed by its data. */
++#include "wolfpsa/psa_store.h"
++
++#ifndef WOLFBOOT_PS_STORE_TYPE
++#define WOLFBOOT_PS_STORE_TYPE 0x50
++#endif
++
++struct wolfboot_ps_rec {
++    uint32_t size;
++    uint32_t flags;
++};
+ 
++static struct wolfboot_ps_entry *wolfboot_ps_load(psa_storage_uid_t uid)
++{
++    struct wolfboot_ps_entry *entry;
++    struct wolfboot_ps_rec rec;
++    void *st = NULL;
++    int ok;
++
++    if (wolfPSA_Store_Open(WOLFBOOT_PS_STORE_TYPE, (unsigned long)(uid >> 32),
++                           (unsigned long)(uid & 0xFFFFFFFFU), 1, &st) != 0 ||
++        st == NULL) {
++        return NULL;
++    }
++    entry = NULL;
++    ok = wolfPSA_Store_Read(st, (unsigned char *)&rec, sizeof(rec)) ==
++             (int)sizeof(rec) &&
++         rec.size <= WOLFBOOT_PS_MAX_DATA;
++    if (ok) {
++        entry = wolfboot_ps_alloc(uid);
++    }
++    if (entry != NULL) {
++        if (rec.size > 0 &&
++            wolfPSA_Store_Read(st, entry->data, (int)rec.size) != (int)rec.size) {
++            wc_ForceZero(entry->data, sizeof(entry->data));
++            entry->in_use = 0;
++            entry = NULL;
++        }
++        else {
++            entry->size = rec.size;
++            entry->flags = (psa_storage_create_flags_t)rec.flags;
++        }
++    }
++    wolfPSA_Store_Close(st);
++    return entry;
++}
++
++static int wolfboot_ps_save(const struct wolfboot_ps_entry *entry)
++{
++    struct wolfboot_ps_rec rec;
++    void *st = NULL;
++    int ok;
++
++    rec.size = (uint32_t)entry->size;
++    rec.flags = (uint32_t)entry->flags;
++    if (wolfPSA_Store_Open(WOLFBOOT_PS_STORE_TYPE,
++                           (unsigned long)(entry->uid >> 32),
++                           (unsigned long)(entry->uid & 0xFFFFFFFFU), 0,
++                           &st) != 0 || st == NULL) {
++        return -1;
++    }
++    ok = wolfPSA_Store_Write(st, (unsigned char *)&rec, sizeof(rec)) ==
++             (int)sizeof(rec) &&
++         (entry->size == 0 ||
++          wolfPSA_Store_Write(st, (unsigned char *)entry->data,
++                              (int)entry->size) == (int)entry->size);
++    wolfPSA_Store_Close(st);
++    return ok ? 0 : -1;
++}
++
++static void wolfboot_ps_unsave(psa_storage_uid_t uid)
++{
++    (void)wolfPSA_Store_Remove(WOLFBOOT_PS_STORE_TYPE, (unsigned long)(uid >> 32),
++                               (unsigned long)(uid & 0xFFFFFFFFU));
++}
++#endif /* WOLFBOOT_PSA_PS_PERSISTENT */
++
++static struct wolfboot_ps_entry *wolfboot_ps_find(psa_storage_uid_t uid)
++{
++    struct wolfboot_ps_entry *entry = wolfboot_ps_find_ram(uid);
++#ifdef WOLFBOOT_PSA_PS_PERSISTENT
++    if (entry == NULL) {
++        entry = wolfboot_ps_load(uid);
++    }
++#endif
++    return entry;
++}
++
+ static int32_t arm_tee_psa_ps_dispatch(int32_t type, const psa_invec *in_vec,
+     size_t in_len, psa_outvec *out_vec, size_t out_len);
+ 
+@@ -940,6 +1032,14 @@
+         }
+         entry->size = data_len;
+         entry->flags = *flags;
++#ifdef WOLFBOOT_PSA_PS_PERSISTENT
++        if (wolfboot_ps_save(entry) != 0) {
++            /* not stored: drop the cached copy too */
++            wc_ForceZero(entry->data, sizeof(entry->data));
++            entry->in_use = 0;
++            return PSA_ERROR_STORAGE_FAILURE;
++        }
++#endif
+         return PSA_SUCCESS;
+     }
+     if (type == ARM_TEE_PS_GET) {
+@@ -1026,6 +1126,9 @@
+         if (entry == NULL) {
+             return PSA_ERROR_DOES_NOT_EXIST;
+         }
++#ifdef WOLFBOOT_PSA_PS_PERSISTENT
++        wolfboot_ps_unsave(uid_s);
++#endif
+         wc_ForceZero(entry->data, sizeof(entry->data));
+         entry->in_use = 0;
+         entry->uid = 0;

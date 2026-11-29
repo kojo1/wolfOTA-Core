@@ -1,0 +1,174 @@
+From: wolfOTA PoC
+Subject: [PATCH] Per-type socket buffer sizes for UDP and ICMP
+
+RXBUF_UDP_SIZE / TXBUF_UDP_SIZE and RXBUF_ICMP_SIZE / TXBUF_ICMP_SIZE size
+the UDP and ICMP socket buffers separately from the TCP ones; undefined ones
+fall back to RXBUF_SIZE / TXBUF_SIZE. Defining any of them moves the socket
+buffers into per-type pools in struct wolfIP (WOLFIP_SOCK_BUF_POOLS); without
+them struct tsocket keeps its embedded buffers and the layout is unchanged.
+
+Base: wolfIP v1.1.0. Unit tests (default configuration): 1704/1704 pass.
+---
+diff --git a/src/wolfip.c b/src/wolfip.c
+index 952d93c..63cfb3f 100644
+--- a/src/wolfip.c
++++ b/src/wolfip.c
+@@ -1322,6 +1322,32 @@ struct sock_gen {
+ #define SOCKET_GEN(fd) \
+     ((uint16_t)(((unsigned int)(fd) >> SOCKET_GEN_SHIFT) & SOCKET_GEN_MASK))
+ 
++/* Per-type socket buffer sizes.
++ * Every TCP, UDP and ICMP socket owns one RX and one TX buffer, by default
++ * RXBUF_SIZE / TXBUF_SIZE embedded in struct tsocket. UDP and ICMP traffic
++ * (DHCP, DNS, ping) usually needs far less than a TCP window: defining any of
++ * RXBUF_UDP_SIZE, TXBUF_UDP_SIZE, RXBUF_ICMP_SIZE, TXBUF_ICMP_SIZE moves the
++ * buffers into per-type pools in struct wolfIP (WOLFIP_SOCK_BUF_POOLS) and
++ * sizes them per type; the ones left undefined fall back to RXBUF_SIZE /
++ * TXBUF_SIZE. A buffer must hold at least one frame (LINK_MTU) plus its
++ * descriptor. Without these defines the layout is unchanged. */
++#if defined(RXBUF_UDP_SIZE) || defined(TXBUF_UDP_SIZE) || \
++    defined(RXBUF_ICMP_SIZE) || defined(TXBUF_ICMP_SIZE)
++#define WOLFIP_SOCK_BUF_POOLS 1
++#endif
++#ifndef RXBUF_UDP_SIZE
++#define RXBUF_UDP_SIZE RXBUF_SIZE
++#endif
++#ifndef TXBUF_UDP_SIZE
++#define TXBUF_UDP_SIZE TXBUF_SIZE
++#endif
++#ifndef RXBUF_ICMP_SIZE
++#define RXBUF_ICMP_SIZE RXBUF_SIZE
++#endif
++#ifndef TXBUF_ICMP_SIZE
++#define TXBUF_ICMP_SIZE TXBUF_SIZE
++#endif
++
+ struct tsocket {
+     union tsocket_sock {
+         struct tcpsocket tcp;
+@@ -1341,8 +1367,15 @@ struct tsocket {
+     uint8_t recv_ttl;
+     uint8_t last_pkt_ttl;
+     uint8_t close_notify_pending; /* slot reserved for a final CB_EVENT_CLOSED */
++#ifdef WOLFIP_SOCK_BUF_POOLS
++    /* bound once by wolfIP_init() to the slot's buffers in the per-type pools
++     * of struct wolfIP, and kept across socket teardown */
++    uint8_t *rxmem;
++    uint8_t *txmem;
++#else
+     uint8_t rxmem[RXBUF_SIZE];
+     uint8_t txmem[TXBUF_SIZE];
++#endif
+     tsocket_cb callback;
+     void *callback_arg;
+ };
+@@ -1563,6 +1596,14 @@ struct wolfIP {
+     /* Zero-length (GNU extension) when MAX_UDPSOCKETS is 0. */
+     struct tsocket udpsockets[MAX_UDPSOCKETS];
+     struct tsocket icmpsockets[MAX_ICMPSOCKETS];
++#ifdef WOLFIP_SOCK_BUF_POOLS
++    uint8_t tcp_rxmem[MAX_TCPSOCKETS][RXBUF_SIZE];
++    uint8_t tcp_txmem[MAX_TCPSOCKETS][TXBUF_SIZE];
++    uint8_t udp_rxmem[MAX_UDPSOCKETS][RXBUF_UDP_SIZE];
++    uint8_t udp_txmem[MAX_UDPSOCKETS][TXBUF_UDP_SIZE];
++    uint8_t icmp_rxmem[MAX_ICMPSOCKETS][RXBUF_ICMP_SIZE];
++    uint8_t icmp_txmem[MAX_ICMPSOCKETS][TXBUF_ICMP_SIZE];
++#endif
+ #if WOLFIP_RAWSOCKETS
+     struct rawsocket rawsockets[WOLFIP_MAX_RAWSOCKETS];
+ #if WOLFIP_PACKET_SOCKETS
+@@ -3282,8 +3323,8 @@ static struct tsocket *udp_new_socket(struct wolfIP *s)
+             t->proto = WI_IPPROTO_UDP;
+             t->S = s;
+             t->if_idx = 0;
+-            fifo_init(&t->sock.udp.rxbuf, t->rxmem, RXBUF_SIZE);
+-            fifo_init(&t->sock.udp.txbuf, t->txmem, TXBUF_SIZE);
++            fifo_init(&t->sock.udp.rxbuf, t->rxmem, RXBUF_UDP_SIZE);
++            fifo_init(&t->sock.udp.txbuf, t->txmem, TXBUF_UDP_SIZE);
+ #ifdef IP_MULTICAST
+             t->sock.udp.mcast_ttl = 1;
+             t->sock.udp.mcast_loop = 1;
+@@ -3462,8 +3503,8 @@ static struct tsocket *icmp_new_socket(struct wolfIP *s)
+             t->proto = WI_IPPROTO_ICMP;
+             t->S = s;
+             t->if_idx = 0;
+-            fifo_init(&t->sock.udp.rxbuf, t->rxmem, RXBUF_SIZE);
+-            fifo_init(&t->sock.udp.txbuf, t->txmem, TXBUF_SIZE);
++            fifo_init(&t->sock.udp.rxbuf, t->rxmem, RXBUF_ICMP_SIZE);
++            fifo_init(&t->sock.udp.txbuf, t->txmem, TXBUF_ICMP_SIZE);
+             if (tx_has_writable_space(t))
+                 t->events |= CB_EVENT_WRITABLE;
+             return t;
+@@ -7383,7 +7424,16 @@ static void close_socket(struct tsocket *ts)
+     cb = ts->callback;
+     cb_arg = ts->callback_arg;
+     S = ts->S;
++#ifdef WOLFIP_SOCK_BUF_POOLS
++    {
++        uint8_t *rxmem = ts->rxmem, *txmem = ts->txmem;
++        memset(ts, 0, sizeof(struct tsocket));
++        ts->rxmem = rxmem;
++        ts->txmem = txmem;
++    }
++#else
+     memset(ts, 0, sizeof(struct tsocket));
++#endif
+     if (notify) {
+         ts->S = S;
+         ts->proto = WI_IPPROTO_TCP;
+@@ -7849,7 +7899,19 @@ int wolfIP_sock_accept(struct wolfIP *s, int sockfd, struct wolfIP_sockaddr *add
+             if (!newts)
+                 return -WOLFIP_EAGAIN;
+             tcp_preaccept_timeout_stop(ts);
++#ifdef WOLFIP_SOCK_BUF_POOLS
++            {
++                /* the struct copy would alias the listener's buffers: keep
++                 * the child's own and carry the queued bytes over */
++                uint8_t *child_rx = newts->rxmem, *child_tx = newts->txmem;
++                *newts = *ts;
++                newts->rxmem = child_rx;
++                newts->txmem = child_tx;
++                memcpy(newts->rxmem, ts->rxmem, RXBUF_SIZE);
++            }
++#else
+             *newts = *ts;
++#endif
+             newts->sock.tcp.is_listener = 0;
+             newts->sock.tcp.preaccept_timeout_active = 0;
+             newts->sock.tcp.rxbuf.data = newts->rxmem;
+@@ -11618,6 +11680,20 @@ void wolfIP_init(struct wolfIP *s)
+     if (!s)
+         return;
+     memset(s, 0, sizeof(struct wolfIP));
++#ifdef WOLFIP_SOCK_BUF_POOLS
++    for (i = 0; i < MAX_TCPSOCKETS; i++) {
++        s->tcpsockets[i].rxmem = s->tcp_rxmem[i];
++        s->tcpsockets[i].txmem = s->tcp_txmem[i];
++    }
++    for (i = 0; i < MAX_UDPSOCKETS; i++) {
++        s->udpsockets[i].rxmem = s->udp_rxmem[i];
++        s->udpsockets[i].txmem = s->udp_txmem[i];
++    }
++    for (i = 0; i < MAX_ICMPSOCKETS; i++) {
++        s->icmpsockets[i].rxmem = s->icmp_rxmem[i];
++        s->icmpsockets[i].txmem = s->icmp_txmem[i];
++    }
++#endif
+     s->ipcounter = (uint16_t)(wolfIP_getrandom() & 0xFFFF);
+     s->if_count = WOLFIP_MAX_INTERFACES;
+     for (i = 0; i < s->if_count; i++) {
+@@ -13195,7 +13271,14 @@ static void handle_socket_callbacks(struct wolfIP *s)
+             tsocket_cb cb = ts->callback;
+             void *cb_arg = ts->callback_arg;
+             uint16_t events = ts->events;
++#ifdef WOLFIP_SOCK_BUF_POOLS
++            uint8_t *rxmem = ts->rxmem, *txmem = ts->txmem;
+             memset(ts, 0, sizeof(struct tsocket));
++            ts->rxmem = rxmem;
++            ts->txmem = txmem;
++#else
++            memset(ts, 0, sizeof(struct tsocket));
++#endif
+             if (cb)
+                 cb(sock_fd_make(s, MARK_TCP_SOCKET, i), events, cb_arg);
+             continue;

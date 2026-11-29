@@ -9,7 +9,8 @@
  *
  * with one statement - the PSA attestation token (COSE_Sign1) as an OCTET
  * STRING, type O4D_OID_PSA_TOKEN - and the IAK and DeviceID certificates that
- * chain the token's key to the device identity.
+ * chain the token's key to the device identity; for the key of a staged
+ * update also its certificate from the DeviceID (the staged image's TcbInfo).
  *
  * Placement (plan B): the draft carries the bundle as the PKCS#10 attribute
  * id-aa-attestation. wolfSSL's CSR generator cannot add arbitrary attributes,
@@ -61,18 +62,21 @@ static uint8_t* put_hdr(uint8_t* p, uint8_t tag, size_t len)
 }
 
 int o4d_attestation_bundle(const uint8_t* token, size_t token_len,
-                           const uint8_t* iak_cert, size_t iak_len,
-                           const uint8_t* devid_cert, size_t devid_len,
-                           uint8_t* out, size_t max, size_t* len)
+                           const uint8_t* const* cert, const size_t* cert_len,
+                           int ncerts, uint8_t* out, size_t max, size_t* len)
 {
     size_t stmt   = sizeof(O4D_OID_PSA_TOKEN) + hdr_len(token_len) + token_len;
     size_t stmts  = hdr_len(stmt) + stmt;                  /* AttestationStatement */
     size_t atts   = hdr_len(stmts) + stmts;                /* attestations */
-    size_t certs  = iak_len + devid_len;
-    size_t certsq = hdr_len(certs) + certs;                /* certs */
-    size_t body   = atts + certsq;
-    size_t total  = hdr_len(body) + body;
+    size_t certs  = 0, certsq, body, total;
     uint8_t* p = out;
+    int i;
+
+    for (i = 0; i < ncerts; i++)
+        certs += cert_len[i];
+    certsq = hdr_len(certs) + certs;                       /* certs */
+    body   = atts + certsq;
+    total  = hdr_len(body) + body;
 
     if (total > max || total >= 0x10000)
         return -1;
@@ -85,10 +89,10 @@ int o4d_attestation_bundle(const uint8_t* token, size_t token_len,
     memcpy(p, token, token_len);
     p += token_len;
     p = put_hdr(p, 0x30, certs);
-    memcpy(p, iak_cert, iak_len);
-    p += iak_len;
-    memcpy(p, devid_cert, devid_len);
-    p += devid_len;
+    for (i = 0; i < ncerts; i++) {
+        memcpy(p, cert[i], cert_len[i]);
+        p += cert_len[i];
+    }
     *len = (size_t)(p - out);
     return 0;
 }
@@ -102,6 +106,7 @@ int o4d_csr_build(ecc_key* key, const char* cn, const uint8_t* bundle,
 
     if (wc_InitCert(&cert) != 0)
         return -1;
+    cert.version = 0;   /* PKCS#10 v1 (RFC 2986); wc_InitCert sets X.509 v3 */
     snprintf(cert.subject.commonName, CTC_NAME_SIZE, "%s", cn);
     snprintf(cert.subject.org, CTC_NAME_SIZE, "%s", "wolfOTA-Core");
     cert.sigType = CTC_SHA256wECDSA;
@@ -117,7 +122,9 @@ int o4d_csr_build(ecc_key* key, const char* cn, const uint8_t* bundle,
     }
     if (wc_InitRng(&rng) != 0)
         return -1;
-    /* the signature is made by psa_sign_hash() through the key's CryptoCb */
+    /* the signature is made by the secure side through the key's CryptoCb;
+     * the next key signs only this CertificationRequestInfo */
+    o4d_key_csr_body(out, (size_t)cert.bodySz);
     rc = wc_SignCert_ex(cert.bodySz, cert.sigType, out, (word32)max, ECC_TYPE,
                         key, &rng);
     wc_FreeRng(&rng);

@@ -27,13 +27,18 @@ WB_DEFS  = -D__WOLFBOOT -DFILL_BYTE=0xFF -DWOLFBOOT_HASH_SHA384 -DWOLFBOOT_SIGN_
 PSA_DEFS = -DWOLFCRYPT_TZ_PSA -DWOLFCRYPT_SECURE_MODE -DWOLFSSL_PSA_ENGINE \
            -DWC_ALLOW_ECC_ZERO_HASH -DWOLFSSL_AES_TOUCH_LINES \
            -DNO_DES3 -DNO_DES3_TLS_SUITES -DWOLFCOSE_LEAN -DWOLFCOSE_ENABLE_EXT_SIGN \
-           -DWOLFPSA_CUSTOM_STORE -DWOLFBOOT_PSA_PERSISTENT_KEYS
-# user_settings.h here wraps wolfBoot's and adds what the DICE layer 0 needs
-INCS     = -I. -I.. -I$(C)/secure -I$(C)/include \
+           -DWOLFPSA_CUSTOM_STORE
+# wolfOTA-Core's wolfBoot patches (device/common/wolfboot): persistent keys
+# and Protected Storage, the o4d_sec service (handle O4D_SEC_HANDLE)
+O4D_DEFS = -DWOLFBOOT_PSA_PERSISTENT_KEYS -DWOLFBOOT_PSA_PS_PERSISTENT \
+           -DWOLFBOOT_PS_MAX_DATA=1024 \
+           -DWOLFBOOT_PSA_EXTRA_SERVICE=sec_service_call -DWOLFBOOT_PSA_EXTRA_HANDLE=0x40
+# overlay/user_settings.h wraps wolfBoot's and adds what the DICE layer 0 needs
+INCS     = -I$(C)/secure/overlay -I. -I.. -I$(C)/secure -I$(C)/include \
            -I$(WOLFBOOT) -I$(WOLFBOOT)/include -I$(WOLFSSL) \
            -I$(WOLFPSA) -I$(WOLFPSA)/wolfpsa -I$(WOLFCOSE)/include
 CFLAGS  ?= -Os -Wall -Wno-unused-parameter
-CFLAGS  += -fno-pie $(WB_DEFS) $(PSA_DEFS) $(INCS)
+CFLAGS  += -fno-pie $(WB_DEFS) $(PSA_DEFS) $(O4D_DEFS) $(INCS)
 
 # what options.mk links for WOLFCRYPT_TZ_PSA, plus asn/coding for layer 0
 WOLFCRYPT_SRC = aes asn chacha chacha20_poly1305 cmac coding cryptocb dh ecc error \

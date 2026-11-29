@@ -1,0 +1,28 @@
+From: wolfOTA PoC
+Subject: [PATCH] Configurable TCP out-of-order segment buffer (TCP_OOO_MAX_SEGS)
+
+Each socket holds TCP_OOO_MAX_SEGS out-of-order segments of a full MSS in
+the socket union, so UDP and ICMP sockets pay for it too (~6 KB per socket
+with the default 4). Make it overridable from config.h; the default stays 4.
+
+Base: wolfIP v1.1.0 + 0001-per-type-socket-buffer-sizes.patch.
+---
+--- a/src/wolfip.c
++++ b/src/wolfip.c
+@@ -216,7 +216,16 @@
+ #define TX_WRITABLE_THRESHOLD 1
+ 
+ #define TCP_SACK_MAX_BLOCKS 4
++/* Out-of-order segments a TCP socket keeps (each holds a full MSS). The
++ * buffer sits in the socket union, so every TCP, UDP and ICMP socket carries
++ * TCP_OOO_MAX_SEGS x ~1.5 KB. Constrained devices that see little reordering
++ * can lower it; segments beyond it are dropped and retransmitted. */
++#ifndef TCP_OOO_MAX_SEGS
+ #define TCP_OOO_MAX_SEGS 4
++#endif
++#if TCP_OOO_MAX_SEGS < 1
++#error "TCP_OOO_MAX_SEGS must be at least 1"
++#endif
+ 
+ #define TCP_FLAG_FIN 0x01U
+ #define TCP_FLAG_SYN 0x02U

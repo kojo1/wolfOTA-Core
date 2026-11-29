@@ -1,0 +1,7 @@
+# The EST server for a board on the LAN: docker-compose.yml plus the
+# published port (host 9443 by default: 8443 may be taken by the full
+# wolfOTA PoC; the board is built for EST_PORT, build.sh).
+#   docker compose -f docker-compose.yml -f device/hw/frdm-mcxn947/compose.yml up -d est
+services:
+  est:
+    ports: ["${EST_PORT:-9443}:8443"]

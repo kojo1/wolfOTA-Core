@@ -1,0 +1,38 @@
+wolfBoot PSA service: one extra secure service of the integration
+
+arm_tee_psa_call() dispatches the handles of wolfBoot's own services (crypto,
+protected storage, attestation) only. With WOLFBOOT_PSA_EXTRA_SERVICE=<fn>
+and WOLFBOOT_PSA_EXTRA_HANDLE=<handle>, requests to that handle go to <fn>,
+after the same descriptor copy and non-secure address checks; the
+non-secure side reaches it with psa_call() like any PSA service.
+wolfOTA-Core serves o4d_sec_get_dice_cert() this way. Proposed upstream.
+
+--- a/src/arm_tee_psa_ipc.c
++++ b/src/arm_tee_psa_ipc.c
+@@ -867,12 +867,26 @@
+     }
+     return (psa_handle_t)PSA_ERROR_CONNECTION_REFUSED;
+ }
++
++#ifdef WOLFBOOT_PSA_EXTRA_SERVICE
++/* A secure service of the integration, next to wolfBoot's own: requests to
++ * the handle WOLFBOOT_PSA_EXTRA_HANDLE go to WOLFBOOT_PSA_EXTRA_SERVICE()
++ * with the descriptors already copied and checked by arm_tee_psa_call(). */
++int32_t WOLFBOOT_PSA_EXTRA_SERVICE(int32_t type, const psa_invec *in_vec,
++    size_t in_len, psa_outvec *out_vec, size_t out_len);
++#endif
+ 
+ static int32_t arm_tee_psa_dispatch(psa_handle_t handle, int32_t type,
+     const psa_invec *in_vec, size_t in_len,
+     psa_outvec *out_vec, size_t out_len)
+ {
+     (void)type;
++
++#ifdef WOLFBOOT_PSA_EXTRA_SERVICE
++    if (handle == (psa_handle_t)(WOLFBOOT_PSA_EXTRA_HANDLE)) {
++        return WOLFBOOT_PSA_EXTRA_SERVICE(type, in_vec, in_len, out_vec, out_len);
++    }
++#endif
+ 
+     if (handle == (psa_handle_t)ARM_TEE_CRYPTO_HANDLE) {
+         return wolfboot_crypto_dispatch(in_vec, in_len, out_vec, out_len);

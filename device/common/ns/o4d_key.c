@@ -1,40 +1,62 @@
-/* wolfOTA-Core: the device TLS key, kept by the secure side's PSA Crypto.
+/* wolfOTA-Core: the device key, kept by the secure side.
  *
- * The key is a persistent, non-exportable P-256 key (O4D_TLS_KEY_ID).
- * wolfCrypt sees an ecc_key with the public point and the CryptoCb device
- * O4D_PSA_DEVID; its signatures (the CSR here, TLS CertificateVerify later)
- * are made by psa_sign_hash() on the secure side. */
+ * Dev_F1 = KDF(CDI_F1, "wolfOTA Dev") is derived by the secure side from the
+ * running image at every boot; it is never stored or exported and changes
+ * with the image (design 10.4). wolfCrypt sees an ecc_key with the public
+ * point and a CryptoCb device id; its signatures (the CSR, TLS
+ * CertificateVerify) are made on the secure side:
+ *
+ *   O4D_DEV_DEVID   Dev_F1 of the running image: any SHA-256/384 hash
+ *   O4D_NEXT_DEVID  Dev_F1' of a staged update: its own CSR only - the
+ *                   secure side checks the CertificationRequestInfo
+ */
 #include "o4d.h"
+#include "o4d_sec.h"
 
 #include <psa/crypto.h>
 
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/cryptocb.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
+#include <wolfssl/wolfcrypt/sha256.h>
 
 #include <stdio.h>
 #include <string.h>
 
-static int psa_cb(int devId, wc_CryptoInfo* info, void* ctx)
+static const uint8_t* g_cri;
+static size_t g_cri_len;
+
+void o4d_key_csr_body(const uint8_t* cri, size_t len)
 {
-    uint8_t rs[64];
-    size_t n = 0;
-    psa_algorithm_t alg;
-    psa_status_t st;
-    (void)devId; (void)ctx;
+    g_cri = cri;
+    g_cri_len = len;
+}
+
+static int dev_cb(int devId, wc_CryptoInfo* info, void* ctx)
+{
+    uint8_t rs[64], h[32];
+    int rc;
+    (void)ctx;
 
     if (info->algo_type != WC_ALGO_TYPE_PK ||
         info->pk.type != WC_PK_TYPE_ECDSA_SIGN)
         return CRYPTOCB_UNAVAILABLE;
-    switch (info->pk.eccsign.inlen) {
-    case 32: alg = PSA_ALG_ECDSA(PSA_ALG_SHA_256); break;
-    case 48: alg = PSA_ALG_ECDSA(PSA_ALG_SHA_384); break;
-    default: return BAD_FUNC_ARG;
+    if (devId == O4D_DEV_DEVID) {
+        if (info->pk.eccsign.inlen != 32 && info->pk.eccsign.inlen != 48)
+            return BAD_FUNC_ARG;
+        rc = o4d_sec_dev_sign_hash(info->pk.eccsign.in, info->pk.eccsign.inlen, rs);
     }
-    st = psa_sign_hash(O4D_TLS_KEY_ID, alg, info->pk.eccsign.in,
-                       info->pk.eccsign.inlen, rs, sizeof(rs), &n);
-    if (st != PSA_SUCCESS || n != sizeof(rs)) {
-        fprintf(stderr, "[o4d] psa_sign_hash failed (%d)\n", (int)st);
+    else {
+        /* the secure side hashes the request info itself: it must be the
+         * one this hash is of */
+        if (g_cri == NULL || info->pk.eccsign.inlen != sizeof(h) ||
+            wc_Sha256Hash(g_cri, (word32)g_cri_len, h) != 0 ||
+            memcmp(h, info->pk.eccsign.in, sizeof(h)) != 0)
+            return BAD_FUNC_ARG;
+        rc = o4d_sec_next_sign_csr(g_cri, g_cri_len, rs);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "[o4d] device key: secure-side signature refused\n");
         return WC_HW_E;
     }
     return wc_ecc_rs_raw_to_sig(rs, 32, rs + 32, 32, info->pk.eccsign.out,
@@ -45,49 +67,22 @@ int o4d_key_register(void)
 {
     if (psa_crypto_init() != PSA_SUCCESS)
         return -1;
-    return wc_CryptoCb_RegisterDevice(O4D_PSA_DEVID, psa_cb, NULL) == 0 ? 0 : -1;
-}
-
-int o4d_key_exists(void)
-{
-    uint8_t pub[65];
-    size_t n = 0;
-    return psa_export_public_key(O4D_TLS_KEY_ID, pub, sizeof(pub), &n) ==
-           PSA_SUCCESS && n == sizeof(pub);
-}
-
-int o4d_key_create(void)
-{
-    psa_key_attributes_t a = PSA_KEY_ATTRIBUTES_INIT;
-    psa_key_id_t id = 0;
-    psa_status_t st;
-
-    (void)psa_destroy_key(O4D_TLS_KEY_ID);   /* re-enrollment: a fresh key */
-    psa_set_key_id(&a, O4D_TLS_KEY_ID);
-    psa_set_key_lifetime(&a, PSA_KEY_LIFETIME_PERSISTENT);
-    psa_set_key_type(&a, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
-    psa_set_key_bits(&a, 256);
-    psa_set_key_usage_flags(&a, PSA_KEY_USAGE_SIGN_HASH);
-    psa_set_key_algorithm(&a, PSA_ALG_ECDSA(PSA_ALG_ANY_HASH));
-    st = psa_generate_key(&a, &id);
-    if (st != PSA_SUCCESS || id != O4D_TLS_KEY_ID) {
-        fprintf(stderr, "[o4d] psa_generate_key failed (%d)\n", (int)st);
+    if (wc_CryptoCb_RegisterDevice(O4D_DEV_DEVID, dev_cb, NULL) != 0 ||
+        wc_CryptoCb_RegisterDevice(O4D_NEXT_DEVID, dev_cb, NULL) != 0)
         return -1;
-    }
     return 0;
 }
 
-int o4d_key_load(ecc_key* key)
+int o4d_key_load(int which, ecc_key* key)
 {
     uint8_t pub[65];
-    size_t n = 0;
 
-    if (psa_export_public_key(O4D_TLS_KEY_ID, pub, sizeof(pub), &n) !=
-        PSA_SUCCESS || n != sizeof(pub))
+    if (o4d_sec_dev_pubkey(which, pub) != 0)
         return -1;
-    if (wc_ecc_init_ex(key, NULL, O4D_PSA_DEVID) != 0)
+    if (wc_ecc_init_ex(key, NULL, which == O4D_DEV_NEXT ? O4D_NEXT_DEVID :
+                                                          O4D_DEV_DEVID) != 0)
         return -1;
-    return wc_ecc_import_x963_ex(pub, (word32)n, key, ECC_SECP256R1) == 0 ? 0 : -1;
+    return wc_ecc_import_x963_ex(pub, sizeof(pub), key, ECC_SECP256R1) == 0 ? 0 : -1;
 }
 
 /* SubjectPublicKeyInfo DER, as it appears in the CSR */

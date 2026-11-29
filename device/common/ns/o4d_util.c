@@ -5,11 +5,10 @@
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/sha256.h>
 
-#include <fcntl.h>
+#include <psa/protected_storage.h>
+
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 void o4d_hex(char* out, const uint8_t* in, size_t len)
 {
@@ -49,38 +48,23 @@ int o4d_device_id(const uint8_t* devid_cert, size_t len, char* out, size_t sz)
     return rc;
 }
 
-int o4d_read_file(const char* path, uint8_t** data, size_t* len)
+/* the device certificate (DER) in PSA Protected Storage: kept by the
+ * secure side across resets (wolfBoot patch 0002, the flash key vault) */
+int o4d_cert_load(uint32_t uid, uint8_t* der, size_t max, size_t* len)
 {
-    FILE* f = fopen(path, "rb");
-    long n;
-
-    *data = NULL;
-    if (f == NULL)
+    /* psa_ps_get() returns min(object size, max) bytes */
+    if (psa_ps_get(uid, 0, max, der, len) != PSA_SUCCESS ||
+        *len == 0 || *len >= max)
         return -1;
-    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 ||
-        fseek(f, 0, SEEK_SET) != 0 || (*data = malloc((size_t)n + 1)) == NULL ||
-        fread(*data, 1, (size_t)n, f) != (size_t)n) {
-        fclose(f);
-        free(*data);
-        *data = NULL;
-        return -1;
-    }
-    (*data)[n] = 0;
-    *len = (size_t)n;
-    fclose(f);
     return 0;
 }
 
-int o4d_write_file(const char* path, const uint8_t* data, size_t len, int mode)
+int o4d_cert_save(uint32_t uid, const uint8_t* der, size_t len)
 {
-    char tmp[512];
-    int fd, ok;
+    return psa_ps_set(uid, len, der, 0) == PSA_SUCCESS ? 0 : -1;
+}
 
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, data, len) == (ssize_t)len;
-    ok = (close(fd) == 0) && ok;
-    return (ok && rename(tmp, path) == 0) ? 0 : -1;
+void o4d_cert_remove(uint32_t uid)
+{
+    (void)psa_ps_remove(uid);
 }

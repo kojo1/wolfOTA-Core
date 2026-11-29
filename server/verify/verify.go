@@ -7,6 +7,10 @@
 //
 // with one statement, the PSA attestation token (type OIDPSAToken, stmt an
 // OCTET STRING with the COSE_Sign1), and the IAK and DeviceID certificates.
+// For the next key of a staged update (pre-issuance, design 10.7) the
+// bundle also carries its certificate from the DeviceID, with the staged
+// image's TcbInfo: the CSR key is that certificate's, the token of the
+// running image binds it, and the staged image must be a reference value.
 //
 // Checks: the DICE chain DeviceID (self-signed, registered) -> IAK ->
 // token signature; the token challenge = nonce || SHA-256(CSR SPKI); the
@@ -122,14 +126,44 @@ type Result struct {
 	Version   int
 	Tag       string
 	Lifecycle uint64
+	Next      *Next // the CSR is for the key of a staged image
 }
 
-// LoadRefs reads the reference values.
-func LoadRefs(path string) (Refs, error) {
-	var r Refs
-	b, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(b, &r)
+// Next is the staged image a pre-issuance is for.
+type Next struct {
+	Image   string // its measurement (hex)
+	Version int
+	Tag     string
+}
+
+// LoadRefs reads the reference values: refvals*.json in the factory
+// directory (refvals.json of the sim, refvals-<board>.json of a hardware
+// build), merged.
+func LoadRefs(dir string) (Refs, error) {
+	r := Refs{Bootloader: map[string]string{}}
+	r.Images = map[string]struct {
+		Version int    `json:"version"`
+		Tag     string `json:"tag"`
+	}{}
+	files, err := filepath.Glob(filepath.Join(dir, "refvals*.json"))
+	if err == nil && len(files) == 0 {
+		err = fmt.Errorf("no refvals*.json in %s", dir)
+	}
+	for _, f := range files {
+		var one Refs
+		b, e := os.ReadFile(f)
+		if e == nil {
+			e = json.Unmarshal(b, &one)
+		}
+		if e != nil {
+			return r, fmt.Errorf("%s: %v", f, e)
+		}
+		for k, v := range one.Bootloader {
+			r.Bootloader[k] = v
+		}
+		for k, v := range one.Images {
+			r.Images[k] = v
+		}
 	}
 	return r, err
 }
@@ -189,16 +223,20 @@ func Verify(bundleDER, spki []byte, refs Refs, registry map[string]bool) (*Resul
 		return nil, errors.New("no PSA attestation token in the bundle")
 	}
 
-	// the DICE chain: a self-signed DeviceID and the IAK it issued
-	var devCert, iakCert *x509.Certificate
+	// the DICE chain: a self-signed DeviceID and the IAK it issued (and
+	// the next key's certificate of a pre-issuance)
+	var devCert, iakCert, nextCert *x509.Certificate
 	for _, raw := range b.Certs {
 		c, err := x509.ParseCertificate(raw.FullBytes)
 		if err != nil {
 			return nil, fmt.Errorf("certificate in bundle: %v", err)
 		}
-		if c.CheckSignatureFrom(c) == nil && c.IsCA {
+		switch {
+		case c.CheckSignatureFrom(c) == nil && c.IsCA:
 			devCert = c
-		} else {
+		case len(c.Subject.Organization) == 1 && c.Subject.Organization[0] == "wolfOTA Dev":
+			nextCert = c
+		default:
 			iakCert = c
 		}
 	}
@@ -279,6 +317,36 @@ func Verify(bundleDER, spki []byte, refs Refs, registry map[string]bool) (*Resul
 			ref.Version, res.Version)
 	}
 	res.Tag = ref.Tag
+	if nextCert == nil {
+		return res, nil
+	}
+
+	// pre-issuance: the CSR key is Dev_F1' of a staged, registered image
+	if err := nextCert.CheckSignatureFrom(devCert); err != nil {
+		return res, fmt.Errorf("next key certificate not issued by the DeviceID: %v", err)
+	}
+	if !bytes.Equal(nextCert.RawSubjectPublicKeyInfo, spki) {
+		return res, errors.New("CSR key is not the next key the DeviceID certified")
+	}
+	nextTcb, err := certTcbInfo(nextCert)
+	if err != nil {
+		return res, fmt.Errorf("next key certificate: %v", err)
+	}
+	next := &Next{Image: hex.EncodeToString(measurement(nextTcb)), Version: nextTcb.SVN}
+	nref, ok := refs.Images[next.Image]
+	if !ok {
+		return res, fmt.Errorf("staged image measurement %s... (v%d) is not a reference value",
+			next.Image[:16], next.Version)
+	}
+	if nref.Version != next.Version {
+		return res, fmt.Errorf("staged image is registered as v%d, the device reports v%d",
+			nref.Version, next.Version)
+	}
+	if next.Version <= res.Version {
+		return res, fmt.Errorf("staged image v%d is not newer than v%d", next.Version, res.Version)
+	}
+	next.Tag = nref.Tag
+	res.Next = next
 	return res, nil
 }
 

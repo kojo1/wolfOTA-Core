@@ -13,10 +13,15 @@
  * uses wolfBoot's own PSA client (zephyr/src/arm_tee_*_api.c) unchanged; only
  * psa_call() itself is carried differently (sim_psa_call.c).
  *
- *   o4d-secure <device dir> [--export-deviceid FILE]
+ *   o4d-secure <device dir> [--export-deviceid FILE] [--install-staged]
+ *
+ * --install-staged schedules the image staged in the update partition for
+ * installation and exits: an update that arrives without a pre-issued
+ * certificate (test of the fallback, design 10.7 method B).
  *
  * <device dir> holds internal_flash.dd (what wolfBoot measures), rot/uds.bin
- * (the device-unique secret) and .store (wolfPSA's persistent keys).
+ * (the device-unique secret) and .store (wolfPSA's persistent keys and the
+ * Protected Storage objects).
  */
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/wc_port.h>
@@ -94,11 +99,13 @@ int hal_trng_get_entropy(unsigned char* out, unsigned len)
 
 int wolfBoot_open_image(struct wolfBoot_image* img, uint8_t part)
 {
-    uint8_t* hdr = (uint8_t*)WOLFBOOT_PARTITION_BOOT_ADDRESS;
+    uint8_t* hdr;
     uint32_t magic, size;
 
-    if (img == NULL || part != PART_BOOT)
+    if (img == NULL || (part != PART_BOOT && part != PART_UPDATE))
         return -1;
+    hdr = (uint8_t*)(part == PART_BOOT ? WOLFBOOT_PARTITION_BOOT_ADDRESS :
+                                         WOLFBOOT_PARTITION_UPDATE_ADDRESS);
     memcpy(&magic, hdr, 4);
     memcpy(&size, hdr + 4, 4);
     if (magic != WOLFBOOT_MAGIC ||
@@ -187,13 +194,11 @@ static int serve_one(int fd)
         off += req.out_sz[i];
     }
 
+    /* wolfBoot's PSA dispatch; the o4d_sec handle reaches sec_service_call()
+     * through it (WOLFBOOT_PSA_EXTRA_SERVICE, patch 0003), as on hardware */
     memset(&rsp, 0, sizeof(rsp));
-    if (req.handle == O4D_SEC_HANDLE)
-        rsp.status = sec_service_call(req.type, in_vec, req.in_len,
-                                      out_vec, req.out_len);
-    else
-        rsp.status = arm_tee_psa_call((psa_handle_t)req.handle, req.type,
-                                      in_vec, req.in_len, out_vec, req.out_len);
+    rsp.status = arm_tee_psa_call((psa_handle_t)req.handle, req.type,
+                                  in_vec, req.in_len, out_vec, req.out_len);
 
     /* outputs travel back at their declared size, with the produced length */
     for (i = 0; i < req.out_len; i++)
@@ -220,15 +225,18 @@ int main(int argc, char** argv)
 {
     const char* export_path = NULL;
     struct sockaddr_un sa;
-    int ls, fd, i;
+    int ls, fd, i, install = 0;
 
     if (argc < 2) {
         fprintf(stderr, "usage: %s <device dir> [--export-deviceid FILE]\n", argv[0]);
         return 2;
     }
-    for (i = 2; i + 1 < argc; i++)
-        if (strcmp(argv[i], "--export-deviceid") == 0)
+    for (i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--export-deviceid") == 0 && i + 1 < argc)
             export_path = argv[++i];
+        else if (strcmp(argv[i], "--install-staged") == 0)
+            install = 1;
+    }
     if (chdir(argv[1]) != 0) {
         perror(argv[1]);
         return 1;
@@ -242,10 +250,13 @@ int main(int argc, char** argv)
         fprintf(stderr, "[secure] crypto init failed\n");
         return 1;
     }
-    if (sec_dice_init() != 0) {
-        fprintf(stderr, "[secure] DICE layer 0 failed\n");
-        return 1;
+    if (install) {
+        sec_rot_fwu_install();
+        printf("[secure] staged image scheduled for installation\n");
+        return 0;
     }
+    /* the DICE layer 0 runs at the first request, as on hardware: wolfBoot
+     * (started after this process) may install an update first */
 
     if (export_path != NULL) {
         const uint8_t* der;

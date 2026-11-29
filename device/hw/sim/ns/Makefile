@@ -1,8 +1,9 @@
 # wolfOTA-Core sim: the non-secure application (o4d), a wolfBoot sim image.
 #
 # Links the portable application (device/common/ns), wolfBoot's PSA client
-# (zephyr/src/arm_tee_crypto_api.c, arm_tee_attest_api.c - unchanged) and the
-# sim's psa_call() (sim_psa_call.c) against the device SDK (wolfSSL +
+# (zephyr/src/arm_tee_crypto_api.c, arm_tee_attest_api.c, arm_tee_ps_api.c -
+# unchanged), the sim platform (sim_platform.c) and the sim's psa_call()
+# (sim_psa_call.c) against the device SDK (wolfSSL +
 # wolfCert). It may reach the secure side only through psa_call():
 # "check-boundary" fails the build otherwise.
 #
@@ -23,8 +24,9 @@ CFLAGS  += -fno-pie -I$(C)/ns -I$(C)/include -I.. \
            -I$(SDK)/include
 LDLIBS   = $(SDK)/lib/libwolfcert.a $(SDK)/lib/libwolfssl.a -lm
 
-APP_SRC  = o4d_main.c o4d_key.c o4d_csr.c o4d_nonce.c o4d_util.c o4d_sec_client.c
-PSA_SRC  = arm_tee_crypto_api.c arm_tee_attest_api.c
+APP_SRC  = o4d_main.c o4d_key.c o4d_csr.c o4d_nonce.c o4d_util.c o4d_transport.c \
+           o4d_sec_client.c sim_platform.c
+PSA_SRC  = arm_tee_crypto_api.c arm_tee_attest_api.c arm_tee_ps_api.c
 APP_OBJS = $(addprefix $(OBJDIR)/,$(APP_SRC:.c=.o))
 PSA_OBJS = $(addprefix $(OBJDIR)/,$(PSA_SRC:.c=.o) sim_psa_call.o)
 

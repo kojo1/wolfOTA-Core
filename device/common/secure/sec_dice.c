@@ -6,6 +6,13 @@
  *  IAK cert        issued by DeviceID for the current IAK of wolfBoot's PSA
  *                  attestation service; TcbInfo layer 1 = image measurement,
  *                  version and SVN.
+ *  Dev_F1          the device (TLS) key, KDF(CDI_F1, "wolfOTA Dev") with
+ *                  CDI_F1 = KDF(CDI_F0, image measurement): derived at every
+ *                  boot, never stored or exported, it changes with the image.
+ *  Dev_F1' + cert  the same for the image staged in the UPDATE partition, and
+ *                  its certificate issued by DeviceID (TcbInfo layer 1 = the
+ *                  staged image): obtained before the update is installed
+ *                  (pre-issuance, design 10.7).
  * The IAK itself never leaves wolfBoot's attestation service (dice.c); only
  * its public key is certified here. wolfBoot does not issue these
  * certificates (yet): this is the part wolfOTA-Core adds to the secure world.
@@ -49,6 +56,18 @@ static uint8_t* g_devid_cert;
 static size_t   g_devid_cert_len;
 static uint8_t* g_iak_cert;
 static size_t   g_iak_cert_len;
+
+/* device key: CDI_F0 stays in secure RAM to derive Dev_F1 and Dev_F1'
+ * (software DICE: the UDS is readable at run time anyway) */
+static uint8_t  g_cdi0[32];
+static ecc_key  g_dev;                 /* Dev_F1, running image */
+static int      g_dev_ready;
+static ecc_key  g_next;                /* Dev_F1', staged image */
+static int      g_next_ready;
+static uint8_t* g_next_cert;
+static size_t   g_next_cert_len;
+static WC_RNG   g_rng;
+static int      g_rng_ready;
 
 #ifdef O4D_DICE_HW
 /* DeviceID key in the RoT hardware (ELS on MCXN947): derived there from the
@@ -106,6 +125,20 @@ static int derive_key(const uint8_t cdi[32], const char* label, ecc_key* key)
             rc = wc_ecc_make_pub(key, NULL);
     }
     memset(priv, 0, sizeof(priv));
+    return rc;
+}
+
+/* Dev key of an image: KDF(KDF(CDI_F0, measurement), "wolfOTA Dev") */
+static int derive_dev(const uint8_t meas[SEC_MEAS_LEN], ecc_key* key)
+{
+    uint8_t cdi1[32];
+    int rc;
+
+    if (wc_HKDF_Extract(WC_SHA256, meas, SEC_MEAS_LEN, g_cdi0, sizeof(g_cdi0),
+                        cdi1) != 0)
+        return -1;
+    rc = derive_key(cdi1, "wolfOTA Dev", key);
+    memset(cdi1, 0, sizeof(cdi1));
     return rc;
 }
 
@@ -324,6 +357,14 @@ int sec_dice_init(void)
         fprintf(stderr, "[dice] DeviceID derivation failed\n");
         goto out;
     }
+    /* layer 1 device key Dev_F1 = f(CDI_F0, image measurement) */
+    memcpy(g_cdi0, cdi0, sizeof(g_cdi0));
+    wc_ecc_init(&g_dev);
+    if (derive_dev(image_meas, &g_dev) != 0) {
+        fprintf(stderr, "[dice] Dev_F1 derivation failed\n");
+        goto out;
+    }
+    g_dev_ready = 1;
 #endif
 
     /* device id = "dev-" + 12 hex of SHA-256(DeviceID public point) */
@@ -338,6 +379,8 @@ int sec_dice_init(void)
 
     if (wc_InitRng(&rng) != 0)
         goto out;
+    if (!g_rng_ready && wc_InitRng(&g_rng) == 0)
+        g_rng_ready = 1;
 
     /* DeviceID certificate: self-signed CA, TcbInfo layer 0 (wolfBoot) */
     wc_InitCert(cert);
@@ -377,7 +420,8 @@ int sec_dice_init(void)
            hx, g_device_id);
     hex(hx, image_meas, 8);
     printf("[dice] layer 1: image v%u measurement %s... -> IAK (wolfBoot PSA "
-           "attestation key) certified by DeviceID\n", (unsigned)fw_version, hx);
+           "attestation key) certified by DeviceID%s\n", (unsigned)fw_version, hx,
+           g_dev_ready ? ", device key Dev_F1" : "");
     rc = 0;
 
 rng_out:
@@ -391,9 +435,21 @@ out:
     return rc;
 }
 
+/* on hardware the first request runs the layer 0, once (the sim does the
+ * same: its secure process starts before wolfBoot installs an update) */
+static int ready(void)
+{
+    static int tried;
+    if (!g_ready && !tried) {
+        tried = 1;
+        (void)sec_dice_init();
+    }
+    return g_ready;
+}
+
 int sec_dice_get_cert(int which, const uint8_t** der, size_t* len)
 {
-    if (!g_ready)
+    if (!ready())
         return -1;
     switch (which) {
     case O4D_CERT_DEVICEID:
@@ -404,7 +460,156 @@ int sec_dice_get_cert(int which, const uint8_t** der, size_t* len)
         *der = g_iak_cert;
         *len = g_iak_cert_len;
         return 0;
+    case O4D_CERT_DEV_NEXT:
+        if (!g_next_ready)
+            return -1;
+        *der = g_next_cert;
+        *len = g_next_cert_len;
+        return 0;
     default:
         return -1;
     }
+}
+
+/* ---- the device key ------------------------------------------------------ */
+
+int sec_dice_dev_pubkey(int which, uint8_t pub[65])
+{
+    ecc_key* k = which == O4D_DEV_NEXT ? &g_next : &g_dev;
+    word32 n = 65;
+
+    if (!ready() || !(which == O4D_DEV_NEXT ? g_next_ready : g_dev_ready))
+        return -1;
+    return wc_ecc_export_x963(k, pub, &n) == 0 && n == 65 ? 0 : -1;
+}
+
+static int sign_raw(ecc_key* k, const uint8_t* hash, size_t hash_len,
+                    uint8_t rs[64])
+{
+    uint8_t der[80];
+    word32 der_len = sizeof(der), rl = 32, sl = 32;
+    uint8_t r[32], sv[32];
+
+    if (!g_rng_ready ||
+        wc_ecc_sign_hash(hash, (word32)hash_len, der, &der_len, &g_rng, k) != 0 ||
+        wc_ecc_sig_to_rs(der, der_len, r, &rl, sv, &sl) != 0 || rl > 32 || sl > 32)
+        return -1;
+    memset(rs, 0, 64);
+    memcpy(rs + 32 - rl, r, rl);
+    memcpy(rs + 64 - sl, sv, sl);
+    return 0;
+}
+
+int sec_dice_dev_sign_hash(const uint8_t* hash, size_t hash_len, uint8_t rs[64])
+{
+    if (!ready() || !g_dev_ready || (hash_len != 32 && hash_len != 48))
+        return -1;
+    return sign_raw(&g_dev, hash, hash_len, rs);
+}
+
+/* Dev_F1' for the image staged in the UPDATE partition, and its certificate
+ * from the DeviceID with the staged image's TcbInfo (layer 1) */
+int sec_dice_next_prepare(void)
+{
+    uint8_t meas[SEC_MEAS_LEN], ext[256];
+    uint32_t ver = 0;
+    char cn[64], vs[16], hx[17];
+    size_t ext_len;
+    Cert* cert;
+    int rc = -1;
+
+    if (!ready() || !g_dev_ready)
+        return -1;
+    if (sec_rot_staged_image(meas, &ver) != 0 || ver <= sec_rot_image_version())
+        return -2;                          /* nothing newer is staged */
+    g_next_ready = 0;
+    free(g_next_cert);
+    g_next_cert = NULL;
+    wc_ecc_free(&g_next);
+    wc_ecc_init(&g_next);
+    if (derive_dev(meas, &g_next) != 0)
+        return -1;
+
+    cert = (Cert*)XMALLOC(sizeof(Cert), NULL, DYNAMIC_TYPE_CERT);
+    if (cert == NULL)
+        return -1;
+    wc_InitCert(cert);
+    snprintf(cn, sizeof(cn), "%s Dev v%u", g_device_id, (unsigned)ver);
+    set_name(&cert->subject, cn, "wolfOTA Dev");
+    cert->daysValid = 3650;
+    set_validity(cert);
+    cert->sigType = CTC_SHA256wECDSA;
+    wc_SetKeyUsage(cert, "digitalSignature");
+    wc_SetIssuerBuffer(cert, g_devid_cert, (int)g_devid_cert_len);
+    wc_SetAuthKeyIdFromCert(cert, g_devid_cert, (int)g_devid_cert_len);
+    snprintf(vs, sizeof(vs), "%u", (unsigned)ver);
+    ext_len = tcb_info(ext, "o4d", vs, (int)ver, 1, meas);
+    wc_SetCustomExtension(cert, 0, OID_TCG_DICE_TCBINFO, ext, (word32)ext_len);
+    if (make_cert(cert, &g_next, &g_deviceid, &g_rng, &g_next_cert,
+                  &g_next_cert_len) == 0) {
+        g_next_ready = 1;
+        rc = 0;
+        hex(hx, meas, 8);
+        printf("[dice] staged image v%u measurement %s... -> next device key "
+               "Dev_F1' certified by DeviceID\n", (unsigned)ver, hx);
+    }
+    XFREE(cert, NULL, DYNAMIC_TYPE_CERT);
+    return rc;
+}
+
+/* DER element at p (< end): its total size, the content in *c / *clen */
+static size_t der_elem(const uint8_t* p, const uint8_t* end, uint8_t tag,
+                       const uint8_t** c, size_t* clen)
+{
+    size_t h = 2, n;
+
+    if (end - p < 2 || p[0] != tag)
+        return 0;
+    n = p[1];
+    if (n & 0x80) {
+        size_t i, k = n & 0x7F;
+        if (k == 0 || k > 2 || (size_t)(end - p) < 2 + k)
+            return 0;
+        for (n = 0, i = 0; i < k; i++)
+            n = (n << 8) | p[2 + i];
+        h += k;
+    }
+    if ((size_t)(end - p) < h + n)
+        return 0;
+    *c = p + h;
+    *clen = n;
+    return h + n;
+}
+
+/* The next key signs nothing but a CertificationRequestInfo for itself:
+ *   SEQUENCE { INTEGER 0, Name, SubjectPublicKeyInfo = Dev_F1', [0] ... } */
+int sec_dice_next_sign_csr(const uint8_t* cri, size_t cri_len, uint8_t rs[64])
+{
+    uint8_t spki[128], hash[32];
+    const uint8_t *body, *c, *p, *end;
+    size_t body_len, clen, n;
+    int spki_len;
+
+    if (!ready() || !g_next_ready)
+        return -1;
+    if (der_elem(cri, cri + cri_len, 0x30, &body, &body_len) != cri_len)
+        return -1;
+    p = body;
+    end = body + body_len;
+    if ((n = der_elem(p, end, 0x02, &c, &clen)) == 0 || clen != 1 || c[0] != 0)
+        return -1;                                     /* version 0 */
+    p += n;
+    if ((n = der_elem(p, end, 0x30, &c, &clen)) == 0)  /* subject */
+        return -1;
+    p += n;
+    if ((n = der_elem(p, end, 0x30, &c, &clen)) == 0)  /* subjectPKInfo */
+        return -1;
+    spki_len = wc_EccPublicKeyToDer(&g_next, spki, sizeof(spki), 1);
+    if (spki_len <= 0 || (size_t)spki_len != n || memcmp(p, spki, n) != 0) {
+        fprintf(stderr, "[dice] next key: not a CSR for Dev_F1', refused\n");
+        return -1;
+    }
+    if (wc_Sha256Hash(cri, (word32)cri_len, hash) != 0)
+        return -1;
+    return sign_raw(&g_next, hash, sizeof(hash), rs);
 }

@@ -1,0 +1,41 @@
+wolfBoot PSA service: the non-secure client's 32-bit size types
+
+The secure side of the PSA IPC (src/arm_tee_psa_ipc.c) declares rot_size_t
+as size_t and answers PS GET_INFO with a struct of size_t fields, while the
+non-secure client (zephyr/include/psa/client.h, zephyr/src/arm_tee_ps_api.c)
+uses uint32_t and struct rot_psa_ps_storage_info_t. Identical on a 32-bit
+Cortex-M; on a 64-bit host (wolfOTA-Core's sim runs the secure side as a
+process) psa_ps_get() and psa_ps_get_info() fail with
+PSA_ERROR_INVALID_ARGUMENT / PSA_ERROR_BUFFER_TOO_SMALL. Use the client's
+types on both sides. No change on 32-bit targets. Proposed upstream.
+
+--- a/src/arm_tee_psa_ipc.c
++++ b/src/arm_tee_psa_ipc.c
+@@ -87,7 +87,9 @@
+ 
+ typedef uint64_t psa_storage_uid_t;
+ typedef uint32_t psa_storage_create_flags_t;
+-typedef size_t rot_size_t;
++/* the non-secure client's types (zephyr/include/psa/client.h,
++ * zephyr/src/arm_tee_ps_api.c): 32-bit sizes on every host */
++typedef uint32_t rot_size_t;
+ 
+ struct psa_storage_info_t {
+     size_t capacity;
+@@ -1112,9 +1114,14 @@
+             return PSA_ERROR_DOES_NOT_EXIST;
+         }
+         {
+-            struct psa_storage_info_t info;
++            /* as the client's struct rot_psa_ps_storage_info_t */
++            struct {
++                rot_size_t capacity;
++                rot_size_t size;
++                psa_storage_create_flags_t flags;
++            } info;
+             info.capacity = WOLFBOOT_PS_MAX_DATA;
+-            info.size = entry->size;
++            info.size = (rot_size_t)entry->size;
+             info.flags = entry->flags;
+             if (out_vec[0].len < sizeof(info)) {
+                 return PSA_ERROR_BUFFER_TOO_SMALL;

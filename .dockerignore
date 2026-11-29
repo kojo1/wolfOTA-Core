@@ -1,5 +1,7 @@
 deps
 build/sim/*-obj
 build/sim/*.bin
+!build/sim/o4d-v2.bin
+!build/sim/o4d-v3.bin
 build/sim/o4d.elf
 .git

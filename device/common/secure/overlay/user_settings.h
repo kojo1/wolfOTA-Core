@@ -1,6 +1,6 @@
-/* wolfOTA-Core sim secure world: wolfBoot's wolfCrypt configuration
- * (include/user_settings.h with WOLFCRYPT_TZ_PSA), plus what the DICE
- * layer 0 needs on top: X.509 generation with the TCG DICE TcbInfo
+/* wolfOTA-Core secure world (sim and hardware): wolfBoot's wolfCrypt
+ * configuration (include/user_settings.h with WOLFCRYPT_TZ_PSA), plus what
+ * the DICE layer 0 needs on top: X.509 generation with the TCG DICE TcbInfo
  * extension and HKDF. */
 #include_next <user_settings.h>
 

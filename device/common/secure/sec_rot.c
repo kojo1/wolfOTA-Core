@@ -65,3 +65,49 @@ uint32_t sec_rot_image_version(void)
         memcpy(&v, p, 4);
     return v;
 }
+
+/* the image staged in the UPDATE partition: its authenticated-header hash
+ * (what wolfBoot will measure once it boots it) and version. Its signature
+ * is checked by wolfBoot before it boots; the device key derived from this
+ * hash only exists if it does (design 10.7). */
+int sec_rot_staged_image(uint8_t meas[SEC_MEAS_LEN], uint32_t* version)
+{
+    struct wolfBoot_image img;
+    uint8_t* p = NULL;
+
+    if (wolfBoot_open_image(&img, PART_UPDATE) != 0)
+        return -1;
+    if (wolfBoot_get_header(&img, HDR_HASH, &p) != SEC_MEAS_LEN || p == NULL)
+        return -2;
+    memcpy(meas, p, SEC_MEAS_LEN);
+    p = NULL;
+    if (wolfBoot_get_header(&img, HDR_VERSION, &p) != 4 || p == NULL)
+        return -2;
+    memcpy(version, p, 4);
+    return 0;
+}
+
+/* update state: trial = the BOOT image runs for the first time after an
+ * update (IMG_STATE_TESTING: wolfBoot rolls back at the next reset unless it
+ * is confirmed); scheduled = the UPDATE image is to be installed */
+void sec_rot_fwu_state(uint8_t* trial, uint8_t* scheduled)
+{
+    uint8_t st = 0;
+
+    *trial = wolfBoot_get_partition_state(PART_BOOT, &st) == 0 &&
+             st == IMG_STATE_TESTING;
+    *scheduled = wolfBoot_get_partition_state(PART_UPDATE, &st) == 0 &&
+                 st == IMG_STATE_UPDATING;
+}
+
+int sec_rot_fwu_install(void)
+{
+    wolfBoot_update_trigger();
+    return 0;
+}
+
+int sec_rot_fwu_accept(void)
+{
+    wolfBoot_success();
+    return 0;
+}

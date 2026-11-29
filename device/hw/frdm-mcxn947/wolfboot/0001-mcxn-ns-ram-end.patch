@@ -1,0 +1,25 @@
+wolfBoot MCXN947: configurable end of the non-secure RAM
+
+The SAU opens 0x20020000-0x20025FFF (24 KB) to the non-secure world, enough
+for wolfBoot's test application. wolfOTA-Core's application (TLS, EST,
+wolfIP with the ENET descriptors and buffers) needs more:
+WOLFBOOT_NS_RAM_END moves the end (wolfOTA-Core: 0x2004DFFF, 184 KB, the
+ENET-DMA-capable SRAM). Default unchanged.
+
+--- a/hal/mcxn.c
++++ b/hal/mcxn.c
+@@ -184,8 +184,12 @@
+             WOLFBOOT_PARTITION_BOOT_ADDRESS + WOLFBOOT_PARTITION_SIZE - 1,
+             0);
+ 
+-    /* Non-secure RAM */
+-    sau_init_region(2, 0x20020000, 0x20025FFF, 0);
++    /* Non-secure RAM: 24 KB for the test application unless the
++     * application needs more (WOLFBOOT_NS_RAM_END) */
++#ifndef WOLFBOOT_NS_RAM_END
++#define WOLFBOOT_NS_RAM_END 0x20025FFF
++#endif
++    sau_init_region(2, 0x20020000, WOLFBOOT_NS_RAM_END, 0);
+ 
+     /* Peripherals */
+     sau_init_region(3, 0x40000000, 0x4005FFFF, 0);
